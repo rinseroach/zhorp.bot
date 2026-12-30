@@ -99,6 +99,64 @@ async def price_worker():
         except Exception as e:
             state['feed']='reconnecting'; state['feed_error']=str(e)[:180]; await asyncio.sleep(3)
 
+
+async def fallback_price_worker():
+    """REST fallback keeps the dashboard live if Binance's websocket is blocked."""
+    global candles
+    async with httpx.AsyncClient(timeout=10) as client:
+        while True:
+            try:
+                # Only use REST when the websocket has not delivered a recent tick.
+                if state.get('updated') is None or time.time()-state['updated']>20:
+                    r=await client.get(BINANCE_REST,params={"symbol":"BTCUSDT","interval":"1m","limit":3})
+                    r.raise_for_status()
+                    for x in r.json():
+                        row=(int(x[0]),float(x[1]),float(x[2]),float(x[3]),float(x[4]),float(x[5]),int(x[6]),float(x[7]),float(x[9]))
+                        if candles and candles[-1][0]==row[0]: candles[-1]=row
+                        elif not candles or row[0]>candles[-1][0]: candles.append(row)
+                        if int(time.time()*1000)>=row[6]: db.upsert_candle(row)
+                        state['price']=row[4]; state['updated']=time.time()
+                        chart_history.append({"t":row[0]/1000,"price":row[4]}); del chart_history[:-180]
+                    candles=candles[-5000:]
+                    state['feed']='connected (REST fallback)'
+                    state['signal']=current_signal()
+                    record_signal(state['signal'])
+                    await broadcast()
+            except Exception as e:
+                state['feed']='reconnecting'
+                state['feed_error']=f"Binance REST fallback: {str(e)[:140]}"
+            await asyncio.sleep(5)
+
+
+async def bootstrap_worker():
+    """Populate history and train once on first boot; retry if upstream is temporarily unavailable."""
+    global model
+    await asyncio.sleep(2)
+    while True:
+        try:
+            count=db.candle_count()
+            if count<5000:
+                state['bootstrap_status']="Downloading historical BTC candles…"
+                await broadcast()
+                result=await sync_history(30)
+                state['history_count']=result['stored_candles']
+            if not model.ready and db.candle_count()>=5000:
+                state['bootstrap_status']="Training model and running walk-forward validation…"
+                await broadcast()
+                result=await asyncio.to_thread(train_and_backtest)
+                model=LogisticModel.from_dict(db.load_model())
+                state['model_ready']=model.ready
+                state['model_metrics']=result['metrics']
+                state['history_count']=db.candle_count()
+            state['bootstrap_status']="Ready" if model.ready else "Historical data loaded; model needs more samples."
+            await broadcast()
+            return
+        except Exception as e:
+            state['bootstrap_status']=f"Automatic setup retry: {str(e)[:180]}"
+            state['bootstrap_error']=str(e)[:250]
+            await broadcast()
+            await asyncio.sleep(60)
+
 async def market_worker():
     while True:
         bucket=int(time.time())-(int(time.time())%900)
@@ -157,7 +215,7 @@ async def lifespan(app):
     global model,candles
     db.init_db(); model=LogisticModel.from_dict(db.load_model()); state['model_ready']=model.ready; state['model_metrics']=db.load_metrics(); state['history_count']=db.candle_count()
     candles=db.get_candles(limit=5000); chart_history.extend({"t":r[0]/1000,"price":r[4]} for r in candles[-180:])
-    tasks=[asyncio.create_task(price_worker()),asyncio.create_task(market_worker()),asyncio.create_task(settlement_worker())]
+    tasks=[asyncio.create_task(price_worker()),asyncio.create_task(fallback_price_worker()),asyncio.create_task(market_worker()),asyncio.create_task(settlement_worker()),asyncio.create_task(bootstrap_worker())]
     yield
     for t in tasks: t.cancel()
 
