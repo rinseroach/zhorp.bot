@@ -1,10 +1,11 @@
-import asyncio, json, os, time
+import asyncio, json, os, time, hmac, hashlib, secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 import httpx, websockets
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi import Request
 from . import db
 from .engine import LogisticModel, feature_vector, make_samples, walk_forward
 
@@ -161,6 +162,58 @@ async def lifespan(app):
     for t in tasks: t.cancel()
 
 app=FastAPI(title='zhorp.bot',lifespan=lifespan)
+
+AUTH_PASSWORD=os.getenv("ZHORP_PASSWORD","")
+AUTH_SECRET=os.getenv("ZHORP_SECRET","")
+SESSION_SECONDS=60*60*24*7
+
+def session_token(expiry):
+    payload=str(expiry)
+    sig=hmac.new(AUTH_SECRET.encode(),payload.encode(),hashlib.sha256).hexdigest()
+    return payload+"."+sig
+
+def valid_session(token):
+    if not AUTH_PASSWORD or not AUTH_SECRET or not token: return False
+    try:
+        expiry,sig=token.split(".",1)
+        if int(expiry)<int(time.time()): return False
+        expected=hmac.new(AUTH_SECRET.encode(),expiry.encode(),hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig,expected)
+    except Exception: return False
+
+LOGIN_HTML="""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#070a10"><title>zhorp.bot login</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#070a10;color:#f5f7fb;font:16px system-ui}.card{width:min(90vw,380px);padding:28px;border:1px solid #263041;border-radius:18px;background:#101722}h1{margin:0 0 8px}p{color:#aab4c3}input,button{width:100%;padding:14px;border-radius:10px;font:inherit}input{margin:16px 0;background:#080d15;border:1px solid #344256;color:white}button{border:0;background:#36e0a0;color:#07120e;font-weight:700}#err{color:#ff8585;min-height:24px}</style></head><body><form class="card" id="login"><h1>zhorp.bot</h1><p>Sign in to your private dashboard.</p><input id="password" type="password" autocomplete="current-password" placeholder="Dashboard password" required><button>Sign in</button><p id="err"></p></form><script>document.querySelector('#login').addEventListener('submit',async e=>{e.preventDefault();const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.querySelector('#password').value})});if(r.ok)location.href='/';else document.querySelector('#err').textContent=r.status===503?'Server login is not configured.':'Incorrect password.'})</script></body></html>"""
+
+
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    path=request.url.path
+    if path in ("/login","/health") or path.startswith("/static/"):
+        return await call_next(request)
+    if not AUTH_PASSWORD or not AUTH_SECRET:
+        return JSONResponse({"detail":"Server authentication is not configured. Set ZHORP_PASSWORD and ZHORP_SECRET."},status_code=503)
+    if not valid_session(request.cookies.get("zhorp_session")):
+        if path=="/": return RedirectResponse("/login",status_code=303)
+        return JSONResponse({"detail":"Authentication required"},status_code=401)
+    return await call_next(request)
+
+@app.get("/login")
+async def login_page(): return HTMLResponse(LOGIN_HTML)
+
+@app.post("/login")
+async def login(request: Request):
+    if not AUTH_PASSWORD or not AUTH_SECRET:
+        return JSONResponse({"detail":"Authentication is not configured"},status_code=503)
+    try: supplied=(await request.json()).get("password","")
+    except Exception: supplied=""
+    if not isinstance(supplied,str) or not secrets.compare_digest(supplied,AUTH_PASSWORD):
+        return JSONResponse({"detail":"Invalid password"},status_code=401)
+    response=JSONResponse({"ok":True})
+    response.set_cookie("zhorp_session",session_token(int(time.time())+SESSION_SECONDS),httponly=True,secure=request.url.scheme=="https",samesite="strict",max_age=SESSION_SECONDS,path="/")
+    return response
+
+@app.get("/health")
+async def health(): return {"ok":True}
+
 app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
 @app.get('/')
 async def home(): return HTMLResponse((ROOT/'static'/'index.html').read_text())
@@ -185,6 +238,8 @@ async def train():
 async def backtest(): return {"metrics":state.get('model_metrics'),"stats":db.prediction_stats(),"threshold":THRESHOLD}
 @app.websocket('/ws')
 async def socket(ws:WebSocket):
+    if not valid_session(ws.cookies.get('zhorp_session')):
+        await ws.close(code=4401); return
     await ws.accept(); clients.add(ws)
     try:
         await ws.send_json({"state":state,"history":chart_history[-180:],"predictions":db.recent_predictions(20),"stats":db.prediction_stats()})
