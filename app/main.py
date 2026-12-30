@@ -186,6 +186,7 @@ async def settlement_worker():
         await asyncio.sleep(30)
 
 async def sync_history(days=30):
+    global candles
     now=int(time.time()*1000); start=now-days*86400000; cursor=start; all_rows=[]
     async with httpx.AsyncClient(timeout=20) as c:
         while cursor<now:
@@ -199,6 +200,12 @@ async def sync_history(days=30):
             if len(data)<1000: break
             await asyncio.sleep(0.08)
     db.bulk_upsert(all_rows)
+    candles=db.get_candles(limit=5000)
+    chart_history.clear()
+    chart_history.extend({"t":r[0]/1000,"price":r[4]} for r in candles[-180:])
+    state['price']=candles[-1][4] if candles else state.get('price')
+    state['history_count']=db.candle_count()
+    state['updated']=time.time() if candles else state.get('updated')
     return {"downloaded":len(all_rows),"stored_candles":db.candle_count(),"days_requested":days}
 
 def train_and_backtest():
